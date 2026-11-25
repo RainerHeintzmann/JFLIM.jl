@@ -61,7 +61,7 @@ function get_tau(data; sigma = 0, irfsigma=4.0, verbose=false)
     Δt = tmid-ti
     factor = ((1-exp(-(tend-(tmid+1))/tau_est))/(1-exp(-((tmid-1)-ti)/tau_est)))
     R = factor * a1 ./ a2  # the factor compensates for the different integration times of the two windows
-    @show minimum(R)
+    verbose && println("minimum ratio: $(minimum(R))")
     R = max.(R, 1.0001)
     tau = Δt ./ log.(R)
     # tau = min.(max.(tau, 0.1),100.0)
@@ -91,7 +91,7 @@ function multi_exp(params, time_data) # , tmp_decays, result)
     τs = params(:τs)
 
     # the line below works, but is quite memory intensive
-    # return sum(offset .+ amps .* MicroscopyTools.soft_theta_pw.(time_data, 0.002f0) .* exp.(.-time_data ./ τs), dims=5);
+    # return sum(offset .+ amps .* soft_theta_pw.(time_data, 0.002f0) .* exp.(.-time_data ./ τs), dims=5);
     tmp_decays = exp.(.- time_data ./ τs)
     result = sum(offset .+ amps .* tmp_decays, dims=5)
     # slice(result, 5, Val(1)) .= offset .+ amps .* tmp_decays
@@ -117,14 +117,14 @@ function multi_exp_irf(params, time_data, period) #, tmp_decays, result)
     τs = params(:τs) 
 
     # the line below works, but is quite memory intensive
-    # return sum(offset .+ amps .* MicroscopyTools.soft_theta_pw.(time_data, 0.002f0) .* exp.(.-time_data ./ τs), dims=5);
+    # return sum(offset .+ amps .* soft_theta_pw.(time_data, 0.002f0) .* exp.(.-time_data ./ τs), dims=5);
 
     # forward = (vec) -> DeconvOptim.conv_aux(conv, multi_exp(time_data, merge(NamedTuple(vec),fixed_val)), otf)
 # otf, conv = plan_conv_r(irf_n, measured, 1);
     # cyclic_time = mod.(time_data .- t0, period) 
     cyclic_time = time_data .- t0 
-    tmp_decays = MicroscopyTools.soft_theta_pw.(cyclic_time, 1.0f0) .* exp.(.- (cyclic_time)./ τs) .+
-                 (1 .- MicroscopyTools.soft_theta_pw.(time_data .- t0, 1.0f0)) .* exp.(.- (period .+ time_data.-t0)./ τs)
+    tmp_decays = soft_theta_pw.(cyclic_time, 1.0f0) .* exp.(.- (cyclic_time)./ τs) .+
+                 (1 .- soft_theta_pw.(time_data .- t0, 1.0f0)) .* exp.(.- (period .+ time_data.-t0)./ τs)
 
     result = @view sum(offset .+ amps .* tmp_decays, dims=5)[:,:,:,:,1]
     # @show size(tmp_decays)
@@ -202,7 +202,7 @@ end
 
 performs the fit of `to_fit` with the starting amplitudes `amp_start` and the lifetimes `tau_start`.
 """
-function do_fit(to_fit, all_start; mytimes=0:size(to_fit,4)-1, period=size(to_fit,4), iterations=20, stat=loss_gaussian, bgnoise=2f0, verbose=true, irf=nothing, fixed_tau=true)
+function do_fit(to_fit, all_start; mytimes=0:size(to_fit,4)-1, period=size(to_fit,4), iterations=20, stat=loss_gaussian, bgnoise=2f0, verbose=true, irf=nothing, fixed_tau=true, kwargs...)
     # tmp_decays, result = alloc_memory(to_fit, all_start);
     fwd = get_fwd(to_fit, irf, mytimes, period); #, tmp_decays, result
     # fwd = let 
@@ -222,10 +222,10 @@ function do_fit(to_fit, all_start; mytimes=0:size(to_fit,4)-1, period=size(to_fi
     #         # doconv
     #     end
     # end
-    # # afer_irf = DeconvOptim.conv_aux(conv, exp.(.- MicroscopyTools.soft_theta_pw.(time_data, 0.2f0) ./ τs)
+    # # afer_irf = DeconvOptim.conv_aux(conv, exp.(.- soft_theta_pw.(time_data, 0.2f0) ./ τs)
 
     start_vals, fixed_vals, forward, backward, get_fit_results = create_forward(fwd, all_start);
-    @time start_simulation = forward(start_vals);
+    # start_simulation = forward(start_vals);
 
     myloss = loss(to_fit, forward, stat, bgnoise);
     # myloss = loss(to_fit, forward, loss_anscombe_pos);
@@ -234,14 +234,14 @@ function do_fit(to_fit, all_start; mytimes=0:size(to_fit,4)-1, period=size(to_fi
     end
 
     # optim_res = InverseModeling.optimize(loss(to_fit, forward), start_vals, iterations=0);
-    @time optim_res1 = optimize_model(myloss, start_vals, iterations=iterations, show_trace=verbose);
+    optim_res1 = optimize_model(myloss, start_vals; iterations=iterations, show_trace=verbose, kwargs...);
 
     if (verbose)
         # @show optim_res
     end
     # @show optim_res = Optim.optimize(loss(measured, forward), start_vals, LBFGS())
     bare, res = get_fit_results(optim_res1)
-    fit = forward(bare);
+    fit = copy(forward(bare));   # (a copy: the convolution returns a reference to its internal buffer)
 
     return bare, res, fit
 end
@@ -354,10 +354,14 @@ All results are in time bins as temporal units.
 - `bgnoise::Float32=2f0`: The background noise level.
 - `period`::Union{Nothing, Float32}=nothing`: The wrap around period in time bins. Default correponds to the given time bins.
 - `rel_threshold::Union{Nothing, Float32}=nothing`:  a threshold to define to which data the fit is applied.
+- `kwargs...`: passed to `optimize_model` (e.g. `callback` of Optim.jl to show progress or stop the fit).
+
+Note: in this (legacy, 4-D) model the offset is added once per exponential component, so the
+background is `num_exponents × offset`. The 6-D model [`flim_forward`](@ref) adds it once.
 
 """
 function flim_fit(to_fit; scale_factor=nothing, use_cuda=false, verbose=true, stat=loss_poisson, iterations=10, irf=nothing, num_exponents=1, fixed_tau=true, fixed_offset=true, amp_positive=true,
-                    tau_start=nothing, global_tau=true, off_start=nothing, amp_start=nothing, t0_start=nothing, all_start=nothing, bgnoise=2f0, period=nothing, rel_threshold=nothing)
+                    tau_start=nothing, global_tau=true, off_start=nothing, amp_start=nothing, t0_start=nothing, all_start=nothing, bgnoise=2f0, period=nothing, rel_threshold=nothing, kwargs...)
     # check the rel_threshold parameter and call flim_fit again
     if !isnothing(rel_threshold)
         summask = get_summask(to_fit, rel_threshold) 
@@ -366,25 +370,22 @@ function flim_fit(to_fit; scale_factor=nothing, use_cuda=false, verbose=true, st
         end
         to_fit = broadcast_mask(to_fit, summask)
         if !isnothing(amp_start)
-            amp_start = broadcast_mask(to_fit, summask)
+            amp_start = broadcast_mask(amp_start, summask)
         end
         if !isnothing(all_start)
-            @show size(all_start[:amps])
-            @show size(summask)
             all_start = merge(all_start, (amps=broadcast_mask(all_start[:amps], summask),))
             if (!global_tau)
-                all_start = merge(all_start, (amps=fill_into_mask(all_start[:τs], summask),))
+                all_start = merge(all_start, (τs=broadcast_mask(all_start[:τs], summask),))
             end
         end
-        @show size(to_fit)
         res, fitres =  flim_fit(to_fit; scale_factor=scale_factor, use_cuda=use_cuda, verbose=verbose, stat=stat, iterations=iterations, irf=irf, 
                     num_exponents=num_exponents, fixed_tau=fixed_tau, fixed_offset=fixed_offset, amp_positive=amp_positive,
-                    tau_start=tau_start, global_tau=global_tau, off_start=off_start, amp_start=amp_start, t0_start=t0_start, all_start=all_start, bgnoise=bgnoise, period=period, rel_threshold=nothing)
+                    tau_start=tau_start, global_tau=global_tau, off_start=off_start, amp_start=amp_start, t0_start=t0_start, all_start=all_start, bgnoise=bgnoise, period=period, rel_threshold=nothing, kwargs...)
 
         res = merge(res, (amps=fill_into_mask(res[:amps], summask),))
         fitres = fill_into_mask(fitres, summask)
         if (!global_tau)
-            res = merge(res, (amps=fill_into_mask(res[:τs], summask),))
+            res = merge(res, (τs=fill_into_mask(res[:τs], summask),))
         end
         return res, fitres
     end
@@ -404,9 +405,9 @@ function flim_fit(to_fit; scale_factor=nothing, use_cuda=false, verbose=true, st
         sigma = Float32(irf)
         irf = JFLIM.normal(Float32, (1,1,1,size(to_fit, time_dim)), sigma=sigma)
         irf = irf ./ sum(irf, dims=4) # changes datatype
-    elseif isa(irf, Array)
+    elseif isa(irf, AbstractArray)
         sigma = 2f0
-        irf ./= sum(irf, dims=4) # normalize each IRF individually
+        irf = irf ./ sum(irf, dims=4) # normalize each IRF individually (not in place: the caller's array stays)
     end
     # flim_curve = mean(to_fit, dims=(1, 2, 3, 5))
     # img_size = (size(to_fit)[1:3]...,1,1)
@@ -440,7 +441,6 @@ function flim_fit(to_fit; scale_factor=nothing, use_cuda=false, verbose=true, st
             tau_start = tau_start[:,:,1:size(to_fit,3),:,:]
         end
         if isnothing(amp_start)
-            @show size(to_fit_no_offset)
             # due to the integral of the exponential decay  being tau_start           
             time_max = min(size(to_fit_no_offset, time_dim), 2*round(Int, mean(tau_start)));
             to_sum = @view to_fit_no_offset[:,:,:,1:time_max];
@@ -457,7 +457,7 @@ function flim_fit(to_fit; scale_factor=nothing, use_cuda=false, verbose=true, st
     to_fit_no_offset = nothing
     # amp_start = maximum(to_fit, dims=(3,4,5)) # ones(Float32, (size(to_fit)[1:3]...,1,1))
     mytimes = axes(to_fit, 4).-1
-    period = (isnothing(period)) ? mytimes[end] : period
+    period = (isnothing(period)) ? size(to_fit, 4) : period   # the measured time span (T bins), as in `do_fit`
 
     if isnothing(t0_start)
         t0_start = nothing # for decay-only fits
@@ -472,7 +472,7 @@ function flim_fit(to_fit; scale_factor=nothing, use_cuda=false, verbose=true, st
 
     if !isnothing(scale_factor)
         scale_factor = Float32.(scale_factor)
-        println("scale factor is: $(scale_factor)")
+        verbose && println("scale factor is: $(scale_factor)")
         if (verbose)
             all_start = get_start_vals(tau_start, off_start, amp_start, t0_start; fixed_tau=fixed_tau, fixed_offset=fixed_offset, amp_positive=amp_positive)
             # @show all_start
@@ -484,21 +484,22 @@ function flim_fit(to_fit; scale_factor=nothing, use_cuda=false, verbose=true, st
     end
 
     if use_cuda
-        CUDA.reclaim()
+        _check_gpu()
+        _gpu_reclaim()
 
-        to_fit = CuArray(to_fit)
-        off_start = CuArray([off_start])
-        tau_start = CuArray(tau_start)
-        amp_start = CuArray(amp_start)
-        t0_start = isnothing(t0_start) ? nothing : CuArray([t0_start;;;;;])
-        mytimes = CuArray(mytimes)
+        to_fit = to_gpu(to_fit)
+        off_start = to_gpu([off_start])
+        tau_start = to_gpu(tau_start)
+        amp_start = to_gpu(amp_start)
+        t0_start = isnothing(t0_start) ? nothing : to_gpu([t0_start;;;;;])
+        mytimes = to_gpu(mytimes)
         if !isnothing(irf)
-            irf = CuArray(irf)
+            irf = to_gpu(irf)
         end
     end
     all_start = get_start_vals(tau_start, off_start, amp_start, t0_start; fixed_tau=fixed_tau, fixed_offset=fixed_offset, amp_positive=amp_positive)
 
-    bare, res, fit = do_fit(to_fit, all_start; mytimes=mytimes, period=period, iterations=iterations, stat=stat, verbose=verbose, irf=irf, fixed_tau=fixed_tau, bgnoise=bgnoise);
+    bare, res, fit = do_fit(to_fit, all_start; mytimes=mytimes, period=period, iterations=iterations, stat=stat, verbose=verbose, irf=irf, fixed_tau=fixed_tau, bgnoise=bgnoise, kwargs...);
 
     if use_cuda
         fit = Array(fit)
@@ -537,7 +538,7 @@ struct ScaleQ10<:ScalingType end # 10 times the 99% qunatile
 
 function flim_fit(to_fit, ::ScaleStdDev; varargs...)
     println("Scaling Data by the StdDev")
-    scale_factor = stddev(to_fit)
+    scale_factor = std(to_fit)
     return flim_fit(to_fit; scale_factor=scale_factor, varargs...)
 end
 

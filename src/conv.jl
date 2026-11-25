@@ -162,13 +162,9 @@ function ChainRulesCore.rrule(::typeof(p_conv_aux!), P, P_inv, u, v, u_ft_stor, 
                 conj(v)
             end
         end
-        barx = let
-            if typeof(barx) <: FillArrays.Fill
-                collect(eltype(u).(barx))
-            else
-                barx
-            end
-        end
+        # a lazy cotangent (e.g. a FillArrays.Fill from `sum`) cannot be written into by the FFT
+        barx = unthunk(barx)
+        barx = barx isa DenseArray ? barx : collect(eltype(u).(barx))
         ∇ = p_conv_aux!(P, P_inv, barx, conj_v, u_ft_stor, copy(out))
         return NoTangent(), NoTangent(), NoTangent(), ∇, NoTangent(), NoTangent(), NoTangent()
     end 

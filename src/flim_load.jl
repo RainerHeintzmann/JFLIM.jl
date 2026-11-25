@@ -1,21 +1,18 @@
 export load_sdt, load_old_sdt
 
-function load_sdt(fn)
-    BioformatsLoader.init(); # Initializes JavaCall with opt and classpath
+"""
+    load_sdt(fn)
 
-    nsets = get_num_sets(fn * ".sdt")
-    dat = []
-    for n in 1:nsets
-        println("Loading set $n of $nsets")
-        push!(dat, bf_import(fn * ".sdt", order="XYZCT", subset=n)[:,:,:,:,1])
-    end
-    data = cat(dat..., dims=5); # fix some strange bug in the data load algorithm
-    return data
-end
+Loads a Becker & Hickl `.sdt` file (`fn` without the extension) with all its sets (e.g. ISM
+detector elements) along dimension 5. Needs `using BioformatsLoader` (package extension; the
+Bio-Formats jar is downloaded at runtime).
+"""
+function load_sdt end
 
 function load_old_sdt(fn, sz, stri=1024)
     fd = open(fn)
     dat = read(fd)
+    close(fd)
     mylen = size(dat)[1]
     spectra = (mylen ÷ (stri*2))
     start = mylen -  spectra * stri * 2
