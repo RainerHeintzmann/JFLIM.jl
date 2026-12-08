@@ -55,7 +55,8 @@ whose last dimension is the microtime, see [`T_DIM`](@ref)):
   the microtime along dimension 6 (e.g. one IRF per detector element along dimension 4). It is
   normalized to unit sum (a copy). `nothing`: no convolution (the decay starts at `t0`).
 - `period`: the laser period in bins (default: the number of measured bins). A period longer than
-  the measured range is modelled over the whole period and cropped to the measured bins.
+  the measured range is modelled over the whole period and cropped to the measured bins; a period
+  somewhat shorter (≥ T/2) shows the onset of the next pulse within the measured bins.
 - `onset_width`: no longer used (the decay is integrated over each bin, see [`flim_decay`](@ref)).
 - `fit_range`: the bins (within `1:T`) the model returns and the fit compares with the data, e.g.
   to leave out bins disturbed by the electronics. The model itself always covers the whole period
@@ -70,7 +71,11 @@ function flim_setup(data; irf=nothing, period=nothing, onset_width=1, fit_range=
     rng = isnothing(fit_range) ? (1:T) : UnitRange{Int}(fit_range)
     (first(rng) >= 1 && last(rng) <= T) || throw(ArgumentError("fit_range $rng outside 1:$T"))
     P = Float32(isnothing(period) ? T : period)
-    P >= T || @warn "period ($P bins) shorter than the measured range ($T bins): the model assumes one period"
+    # a period somewhat shorter than the measured range (the time window slightly longer than the
+    # pulse spacing, e.g. 12.51 ns of bins at 80 MHz) is fine: the decay is periodic in the period
+    # and the next pulse's onset appears in the window; only the IRF convolution wraps at L = T bins
+    # instead of the period, and `a_k` counts the photons in the T bins (slightly more than one period)
+    P >= T / 2 || @warn "period ($P bins) shorter than half the measured range ($T bins): the model covers at most two pulses"
     L = max(T, ceil(Int, P))
     times = _like(data, reshape(Float32.(0:L-1), 1, 1, 1, 1, 1, L))
     irf_ft = nothing; irf_t = nothing
@@ -296,18 +301,19 @@ end
 # The decay onset relative to the IRF: the whole-bin shift (within ±T/4) for which the
 # IRF-convolved single-exponential model (lifetime τ) plus a constant fits the summed decay best
 # (least squares). A start value for t0 (the fit is prone to a false minimum with the onset far
-# before the IRF, traded against the background and the short lifetime). 0 if the IRF does not
-# cover the bins of the decay (e.g. data cropped to a fit range).
-function _estimate_t0(decay, irf, τ)
+# before the IRF, traded against the background and the short lifetime). `fit_range`: the bins of
+# the (cropped) decay within the IRF's bins. 0 if the IRF does not cover the bins of the decay.
+function _estimate_t0(decay, irf, τ; fit_range=nothing)
     T = length(decay)
     h = ndims(irf) == 1 ? Float64.(Array(irf)) :
         vec(sum(Float64, Array(irf); dims=Tuple(d for d in 1:ndims(irf) if d != T_DIM)))
-    (length(h) == T && sum(h) > 0) || return 0f0
-    s = flim_setup(zeros(Float32, ntuple(_ -> 1, 5)..., T); irf=Float32.(h))
+    rng = something(fit_range, 1:length(h))
+    (length(rng) == T && first(rng) >= 1 && last(rng) <= length(h) && sum(h) > 0) || return 0f0
+    s = flim_setup(zeros(Float32, ntuple(_ -> 1, 5)..., T); irf=Float32.(h), fit_range=rng)
     one7(v) = fill(Float32(v), ntuple(_ -> 1, 7))
     y = Float64.(decay)
     best = (Inf, 0f0)
-    for sh in -(T ÷ 4):(T ÷ 4)
+    for sh in -(length(h) ÷ 4):(length(h) ÷ 4)
         m = Float64.(vec(flim_evaluate(s, (amps=one7(1), τs=one7(τ), t0=one7(sh), offset=one7(0)))))
         A = hcat(m, ones(T))
         c = A \ y
@@ -319,15 +325,16 @@ function _estimate_t0(decay, irf, τ)
 end
 
 """
-    flim_start(data, K; irf=nothing, mask=nothing)
+    flim_start(data, K; irf=nothing, mask=nothing, fit_range=nothing)
 
 Start values `(amps, τs, t0, offset)` for a fit of `data` (6-D) with `K` components from the
 summed decay: the offset from the lowest bins, `t0` (with an IRF: the best whole-bin onset, see
 `_estimate_t0`; else the peak), a mean
 lifetime from the first moment after the peak (the components spread around it by factors of
 2), and per-voxel amplitudes from the counts of each voxel above the offset, split equally.
+`fit_range`: the bins of the IRF that `data` (cropped) covers (as for [`flim_setup`](@ref)).
 """
-function flim_start(data, K; irf=nothing, mask=nothing)
+function flim_start(data, K; irf=nothing, mask=nothing, fit_range=nothing)
     d = Array(data)
     T = size(d, T_DIM)
     decay = vec(sum(d; dims=1:5))
@@ -340,7 +347,7 @@ function flim_start(data, K; irf=nothing, mask=nothing)
     tail = max.(decay[ipk:end] .- off_bin, 0.0)
     τm = sum(tail) > 0 ? sum((0:length(tail)-1) .* tail) / sum(tail) : T / 8
     τm = clamp(τm, 0.5, 2.0 * T)
-    isnothing(irf) || (t0 = _estimate_t0(decay, irf, τm))
+    isnothing(irf) || (t0 = _estimate_t0(decay, irf, τm; fit_range=fit_range))
     τs = Float32[τm * 2.0^((k - 1) - (K - 1) / 2) for k in 1:K]
     counts = sum(d; dims=T_DIM) .- off * T                     # (x,y,z,e,m,1)
     amps = max.(counts, 0f0) ./ K
